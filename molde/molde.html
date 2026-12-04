@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1080, height=1920" />
+<title>Claude Wrapped</title>
+<script src="vendor/gsap.min.js"></script>
+<style>
+  @font-face { font-family: "DM Sans"; font-weight: 500; src: url("assets/fonts/DMSans-normal-500.ttf"); }
+  @font-face { font-family: "DM Sans"; font-weight: 700; src: url("assets/fonts/DMSans-normal-700.ttf"); }
+  @font-face { font-family: "DM Sans"; font-weight: 800; src: url("assets/fonts/DMSans-normal-800.ttf"); }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 1080px; height: 1920px; overflow: hidden; background: #1B1A1E; }
+  #root { position: relative; width: 1080px; height: 1920px; overflow: hidden; background: #1B1A1E; font-family: "DM Sans", sans-serif; }
+  #fundo { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; z-index: 1; }
+  #logo { position: absolute; left: 474px; top: 250px; width: 132px; height: 132px; z-index: 5; }
+  #barra { position: absolute; left: 72px; right: 72px; top: 1716px; height: 7px; border-radius: 4px; background: rgba(255,255,255,.22); z-index: 5; overflow: hidden; }
+  #etapas { position: absolute; left: 72px; right: 72px; top: 200px; height: 8px; display: flex; gap: 10px; z-index: 5; }
+  #etapas i { flex: 1; height: 8px; border-radius: 4px; background: #fff; opacity: .2; box-shadow: 0 0 0 1.5px rgba(20,18,24,.35); }
+  #barra i { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; background: #fff; border-radius: 4px; transform-origin: 0 50%; }
+  .cartao { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; z-index: 4; color: var(--c); text-align: center; }
+  .miolo { position: absolute; left: 84px; right: 84px; top: 0; height: 1920px; display: flex; flex-direction: column; align-items: center; justify-content: center; padding-bottom: 40px; }
+  .titulo { font-weight: 800; font-size: 92px; line-height: 1.04; letter-spacing: -0.035em; }
+  .topo { font-weight: 700; font-size: 46px; letter-spacing: -0.02em; margin-bottom: 26px; }
+  .num { font-weight: 800; font-size: 300px; line-height: .92; letter-spacing: -0.055em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .num.palavra { font-size: 260px; letter-spacing: -0.05em; }
+  .unid { font-weight: 800; font-size: 66px; letter-spacing: -0.03em; margin-top: 30px; }
+  .sub { font-weight: 500; font-size: 37px; line-height: 1.32; letter-spacing: -0.01em; margin-top: 34px; opacity: .92; }
+  .titulo + .sub { margin-top: 40px; font-size: 40px; }
+  .sub b { font-weight: 800; }
+  #c0 .miolo { padding-top: 196px; }   /* abre espaço para o símbolo em cima da frase */
+%%CSS_TEMA%%
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="%%TOTAL%%" data-width="1080" data-height="1920">
+  <canvas id="fundo" class="clip" data-start="0" data-duration="%%TOTAL%%" data-track-index="0" width="540" height="960"></canvas>
+  <img id="logo" class="clip" data-start="0" data-duration="%%TOTAL%%" data-track-index="1" src="%%LOGO%%" alt="" />
+  <div id="etapas" class="clip" data-start="0" data-duration="%%TOTAL%%" data-track-index="5">%%ETAPAS%%</div>
+  <div id="barra" class="clip" data-start="0" data-duration="%%TOTAL%%" data-track-index="4"><i id="barrafill"></i></div>
+  %%CARTOES%%
+</div>
+<script>
+(function () {
+  const C = %%DADOS%%;
+  const TOTAL = %%TOTAL%%;
+  const cv = document.getElementById("fundo"), ctx = cv.getContext("2d");
+  const W = 540, H = 960;
+  const T = %%TEMA%%;
+
+  // ---------- grão (fixo, com semente) ----------
+  let s = 12345; const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  const graos = [];
+  for (let k = 0; k < 4; k++) {
+    const g = document.createElement("canvas"); g.width = g.height = 160;
+    const gx = g.getContext("2d"), im = gx.createImageData(160, 160);
+    for (let p = 0; p < im.data.length; p += 4) { const v = rnd() * 255; im.data[p] = im.data[p + 1] = im.data[p + 2] = v; im.data[p + 3] = 255; }
+    gx.putImageData(im, 0, 0); graos.push(ctx.createPattern(g, "repeat"));
+  }
+
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const cl = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+  const suave = (a, b, x) => { const k = cl((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+  const sai = k => 1 - Math.pow(1 - k, 3);
+
+  function traco(desenha, cor, larg, blur, alfa) {
+    ctx.save(); ctx.globalAlpha *= alfa; ctx.filter = `blur(${blur}px)`;
+    ctx.strokeStyle = cor; ctx.lineWidth = larg; ctx.lineCap = "round"; ctx.lineJoin = "round";
+    ctx.beginPath(); desenha(); ctx.stroke(); ctx.restore();
+  }
+
+  // ---------- fundos ----------
+  const PAL = { A: T.palA, B: T.palB };
+  function lente(y0, hw, sag, esp, lado) {
+    // crescente: grossa no meio, fina nas pontas, curvada para o centro da tela
+    ctx.moveTo(270 - hw, y0);
+    ctx.quadraticCurveTo(270, y0 - lado * 2 * (sag + esp), 270 + hw, y0);
+    ctx.quadraticCurveTo(270, y0 - lado * 2 * sag, 270 - hw, y0);
+    ctx.closePath();
+  }
+  function camada(desenha, cor, borda, blur, alfa) {
+    ctx.save(); ctx.globalAlpha *= alfa; ctx.filter = `blur(${blur}px)`;
+    ctx.fillStyle = cor; ctx.strokeStyle = cor; ctx.lineJoin = "round"; ctx.lineWidth = borda;
+    ctx.beginPath(); desenha(); ctx.fill(); if (borda > 0) ctx.stroke(); ctx.restore();
+  }
+  function radar(t, g, pal) {
+    const P = PAL[pal]; const fase = (t * 0.28) % 1;
+    for (const lado of [-1, 1]) {           // -1 = topo, 1 = base
+      for (let j = -1; j < 5; j++) {
+        const q = j + fase;                 // 0 = borda, cresce para o centro
+        if (q < -0.3 || q > 4.0) continue;
+        const borda = lado < 0 ? -6 : H + 6;
+        const entra = (1 - g) * 300;
+        const y0 = borda - lado * (q * 74 - entra);
+        const hw = 330 - q * 62, sag = 24 - q * 3, esp = 32 - q * 4.4;
+        const a = cl(1 - (q - 3.0) / 0.9) * cl((q + 0.3) / 0.6);
+        camada(() => lente(y0, hw, sag, esp, lado), P[0], 46, 24, 0.95 * a);
+        camada(() => lente(y0, hw * 0.97, sag, esp, lado), P[1], 18, 12, 0.9 * a);
+        camada(() => lente(y0 - lado * esp * 0.18, hw * 0.9, sag, esp * 0.72, lado), P[2], 6, 5, a);
+        if (q < 0.9) camada(() => lente(y0 - lado * esp * 0.4, hw * 0.7, sag, esp * 0.25, lado), P[3], 0, 6, (0.9 - q) * a);
+      }
+    }
+  }
+  function lava(t, g) {
+    const fai = [
+      { x0: 150, y0: 1010, x1: 620, y1: 700, amp: 40, f: 0.011, v: 0.7 },
+      { x0: -80, y0: 170, x1: 360, y1: -60, amp: 34, f: 0.013, v: -0.6 },
+    ];
+    const cores = T.lava.map((cor, k) => [cor, [200, 140, 96, 56, 18][k], [32, 22, 15, 10, 7][k]]);
+    for (const [i, F] of fai.entries()) {
+      const ent = (1 - g) * 220 * (i ? -1 : 1);
+      const d = () => {
+        for (let k = 0; k <= 24; k++) {
+          const u = k / 24, x = lerp(F.x0, F.x1, u) + ent * 0.6, y = lerp(F.y0, F.y1, u) + ent;
+          const nx = -(F.y1 - F.y0), ny = F.x1 - F.x0, nl = Math.hypot(nx, ny);
+          const o = Math.sin(u * 7 + t * F.v * 2.2) * F.amp + Math.sin(u * 13 - t * 1.3) * F.amp * 0.4;
+          const X = x + nx / nl * o, Y = y + ny / nl * o;
+          k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y);
+        }
+      };
+      for (const [cor, larg, bl] of cores) traco(d, cor, larg * (1 + 0.06 * Math.sin(t * 1.7 + i)), bl, 0.95);
+    }
+  }
+  function arco(t, g) {
+    const faixas = T.arco;
+    const desenhos = [
+      { cx: 650, cy: 1000, r: 1000, a0: 3.9, a1: 4.8 },
+      { cx: 800, cy: 1350, r: 600, a0: 3.75, a1: 4.45 },
+    ];
+    for (const [i, D] of desenhos.entries()) {
+      const gira = Math.sin(t * 0.5 + i) * 0.05 - (1 - g) * 0.6;
+      faixas.forEach((cor, k) => {
+        const r = D.r + (k - 2) * 19 + Math.sin(t * 1.4 + k) * 2;
+        traco(() => ctx.arc(D.cx, D.cy, r, D.a0 + gira, D.a1 + gira), cor, 22, 7, 0.92);
+      });
+      traco(() => ctx.arc(D.cx, D.cy, D.r, D.a0 + gira, D.a1 + gira), T.arcoHalo, 70, 26, 0.35);
+    }
+  }
+  function brilho(t, g) {
+    const resp = 1 + 0.05 * Math.sin(t * 1.3);
+    const y = lerp(1250, 980, g);
+    let rg = ctx.createRadialGradient(270, y, 10, 270, y, 520 * resp);
+    rg.addColorStop(0, T.brilho[0]); rg.addColorStop(0.45, T.brilho[1]); rg.addColorStop(1, T.brilho[2]);
+    ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+    rg = ctx.createRadialGradient(130, lerp(-200, -40, g), 10, 130, lerp(-200, -40, g), 300);
+    rg.addColorStop(0, T.brilho[3]); rg.addColorStop(1, T.brilho[4]);
+    ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+  }
+  const PALETA_RADAR = { 7: "B" };
+  function fundoDe(i, t, alfa) {
+    if (alfa <= 0.001) return;
+    const c = C[i], g = sai(cl((t - c.ini + 0.25) / 1.1));
+    ctx.save(); ctx.globalAlpha = alfa;
+    if (c.fundo === "radar") radar(t, g, PALETA_RADAR[i] || "A");
+    else if (c.fundo === "lava") lava(t, g);
+    else if (c.fundo === "arco") arco(t, g);
+    else brilho(t, g);
+    ctx.restore();
+  }
+
+  // ---------- números ----------
+  const fmt = v => v.toLocaleString("pt-BR");
+  const nums = C.map((c, i) => c.num != null ? document.getElementById("n" + i) : null);
+  function textoNum(c, v) { return (c.pre || "") + (c.semPonto ? String(v) : fmt(v)) + (c.pos || ""); }
+  function encaixa() {
+    C.forEach((c, i) => {
+      const el = nums[i] || document.querySelector(`#c${i} .palavra`); if (!el) return;
+      const final = c.num != null ? textoNum(c, c.num) : el.textContent;
+      const guarda = el.textContent; el.style.fontSize = ""; el.textContent = final;
+      const base = parseFloat(getComputedStyle(el).fontSize), w = el.scrollWidth, max = 1080 - 2 * 96;
+      if (w > max) el.style.fontSize = (base * max / w).toFixed(1) + "px";
+      el.textContent = guarda;
+    });
+  }
+  const hex = h => [1, 3, 5].map(k => parseInt(h.slice(k, k + 2), 16));
+  const mistura = (a, b, k) => { const A = hex(a), B = hex(b); return `rgb(${A.map((x, j) => Math.round(lerp(x, B[j], k))).join(",")})`; };
+
+  const barra = document.getElementById("barrafill");
+  const etapas = [...document.querySelectorAll("#etapas i")];
+  const logo = document.getElementById("logo");
+  function quadro(t) {
+    // índice do cartão
+    let i = 0; for (let k = 0; k < C.length; k++) if (t >= C[k].ini) i = k;
+    const c = C[i];
+    // fundo com troca suave
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.filter = "none";
+    ctx.fillStyle = T.base; ctx.fillRect(0, 0, W, H);
+    const k = i > 0 ? suave(c.ini - 0.05, c.ini + 0.5, t) : 1;
+    if (k < 1) fundoDe(i - 1, t, 1 - k);
+    fundoDe(i, t, k);
+    // grão
+    ctx.save(); ctx.globalAlpha = T.grao; ctx.globalCompositeOperation = "overlay";
+    const fr = Math.floor(t * 24); ctx.fillStyle = graos[fr % 4];
+    ctx.translate((fr * 37) % 160, (fr * 61) % 160); ctx.fillRect(-160, -160, W + 320, H + 320); ctx.restore();
+    // números contando
+    C.forEach((cc, j) => {
+      const el = nums[j]; if (!el) return;
+      if (cc.de != null) {
+        // segura o ano velho e vira para o novo com um pulo
+        const k = t - cc.ini, vira = 1.9;
+        el.textContent = textoNum(cc, k < vira ? cc.de : cc.num);
+        const pulo = k < vira ? 1 : 1 + 0.14 * Math.exp(-(k - vira) * 5) * Math.cos((k - vira) * 14);
+        el.style.transform = `scale(${pulo.toFixed(4)})`;
+        el.style.color = cc.cor2 ? mistura(cc.cor, cc.cor2, suave(vira - 0.05, vira + 0.35, k)) : cc.cor;
+        return;
+      }
+      const p = cl((t - cc.ini - 0.5) / 1.7), e = sai(p);
+      el.textContent = textoNum(cc, Math.round(cc.num * e));
+      el.style.color = cc.cor2 ? mistura(cc.cor, cc.cor2, suave(0.15, 0.95, p)) : cc.cor;
+    });
+    // barra do cartão
+    barra.style.transform = `scaleX(${cl((t - c.ini) / c.dur).toFixed(4)})`;
+    // símbolo: na abertura fica logo acima da frase, depois sobe para o topo
+    const desce = C.length > 1 ? 1 - suave(C[1].ini - 0.45, C[1].ini + 0.3, t) : 0;
+    logo.style.transform = `translateY(${(497 * desce).toFixed(1)}px)`;
+    // etapas em cima: a atual acende na cor do cartão, as que passaram ficam brancas
+    etapas.forEach((el, j) => {
+      const cc = C[j], liga = suave(cc.ini, cc.ini + 0.35, t);
+      const fim = j + 1 < C.length ? suave(C[j + 1].ini, C[j + 1].ini + 0.35, t) : 0;
+      const corAtual = !cc.cor2 ? cc.cor : cc.de != null ? mistura(cc.cor, cc.cor2, suave(1.85, 2.25, t - cc.ini)) : mistura(cc.cor, cc.cor2, suave(0.15, 0.95, cl((t - cc.ini - 0.5) / 1.7)));
+      el.style.background = fim > 0 ? mistura(cc.cor2 && cc.de == null ? cc.cor2 : cc.cor, T.passada, fim) : liga > 0 ? corAtual : T.passada;
+      el.style.opacity = (fim > 0 ? lerp(1, T.opPassada, fim) : lerp(T.opFutura, 1, liga)).toFixed(3);
+      const brilho = liga * (1 - fim);
+      el.style.boxShadow = brilho > 0.01 ? `0 0 ${(18 * brilho).toFixed(1)}px ${(3 * brilho).toFixed(1)}px ${corAtual}` : T.anel;
+      el.style.transform = `scaleY(${(1 + 0.5 * brilho).toFixed(3)})`;
+    });
+  }
+
+  // ---------- entradas e saídas do texto ----------
+  const tl = gsap.timeline({ paused: true });
+  C.forEach((c, i) => {
+    const el = s => document.querySelectorAll(`#c${i} ${s}`);
+    const F = (sel, ...a) => { const n = el(sel); if (n.length) tl.fromTo(n, ...a); };
+    const ini = c.ini + (i === 0 ? 0.35 : 0.12);
+    const de = { opacity: 0, y: 34, filter: "blur(12px)" }, para = { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.6, ease: "power3.out", immediateRender: false };
+    F(".titulo", de, { ...para, duration: 0.8 }, ini);
+    F(".topo", de, para, ini);
+    F(".num", { opacity: 0, scale: 0.86, filter: "blur(16px)" }, { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.55, ease: "power3.out", immediateRender: false }, ini + 0.3);
+    F(".unid", de, para, ini + 0.55);
+    F(".sub", de, para, ini + (c.titulo ? 0.7 : c.final ? 2.3 : 0.95));
+    if (i < C.length - 1) {
+      const fim = c.ini + c.dur - 0.32;
+      tl.to(el(".miolo > *"), { opacity: 0, y: -24, filter: "blur(10px)", duration: 0.3, ease: "power2.in", stagger: 0.03 }, fim - 0.1);
+    }
+  });
+  // estado de partida de tudo (antes de cada entrada)
+  gsap.set(".miolo > *", { opacity: 0 });
+  const estado = { t: 0 };
+  tl.fromTo(estado, { t: 0 }, { t: TOTAL, duration: TOTAL, ease: "none", immediateRender: false, onUpdate: () => quadro(estado.t) }, 0);
+  tl.set({}, {}, TOTAL);
+  encaixa(); if (document.fonts) document.fonts.ready.then(() => { encaixa(); quadro(estado.t); });
+  quadro(0);
+  window.__timelines = window.__timelines || {}; window.__timelines.main = tl;
+  if (window.__hfForceTimelineRebind) window.__hfForceTimelineRebind();
+})();
+</script>
+</body>
+</html>
