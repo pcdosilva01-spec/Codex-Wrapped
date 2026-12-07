@@ -1,228 +1,244 @@
 #!/usr/bin/env python3
-"""Conta os números do Claude Wrapped a partir do histórico local do Claude Code.
+"""Conta estatísticas verificáveis dos arquivos locais de sessão do OpenAI Codex.
 
-Lê só os arquivos do próprio computador (~/.claude/projects/**/*.jsonl) e grava um
-dados.json. Nada é enviado para fora.
-
-Uso: python3 contar.py --saida dados.json [--ano 2026] [--pasta ~/.claude/projects]
+Não abre o banco de autenticação nem transmite conteúdo. Custos, linhas alteradas,
+commits e duração real de programação não são estimáveis com confiança pelos logs.
 """
-import argparse, collections, datetime as dt, glob, json, os, re, sys, unicodedata
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import pathlib
+import sys
 
-# ---------- preços da API por milhão de tokens: entrada, saída, leitura de cache ----------
-# (escrita de cache = 1,25x a entrada). Estimativa, não é cobrança real.
-PRECOS = [
-    ("fable-5-2", 8, 40, 0.20), ("mythos-5-2", 8, 40, 0.20),
-    ("fable-5-1", 10, 50, 0.25), ("mythos-5-1", 10, 50, 0.25),
-    ("fable-5", 10, 50, 1.0), ("mythos-5", 10, 50, 1.0),
-    ("opus-5-5", 4, 20, 0.20),
-    ("opus-5", 5, 25, 0.5), ("opus-4-8", 5, 25, 0.5), ("opus-4-7", 5, 25, 0.5),
-    ("opus-4-6", 5, 25, 0.5), ("opus-4-5", 5, 25, 0.5),
-    ("opus-4-1", 15, 75, 1.5), ("opus-4", 15, 75, 1.5),
-    ("sonnet-5-5", 2, 10, 0.10), ("sonnet-5", 2, 10, 0.2),
-    ("sonnet-4", 3, 15, 0.3), ("sonnet", 3, 15, 0.3),
-    ("haiku-5-5", 0.10, 0.50, 0.01), ("haiku-4-5", 1, 5, 0.1), ("haiku", 0.8, 4, 0.08),
-    ("opus", 5, 25, 0.5), ("fable", 8, 40, 0.20),
-]
 
-def preco(modelo):
-    m = (modelo or "").lower()
-    for chave, ent, sai, cache in PRECOS:
-        if chave in m:
-            return ent, sai, cache
-    return 4, 20, 0.20  # desconhecido: preço do modelo padrão atual
+def codex_home():
+    return pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex").expanduser()
 
-STOP = set("""
-a o e é de da do das dos que para pra pro com em no na nos nas um uma uns umas os as se eu me te tu
-não nao sim isso esse essa este esta está estão estao estou estava nessa nesse neste nesta dele dela deles
-delas mais mas tem têm como você voce vocês voces vc quero queria agora aqui ali aí lá pode podes poder
-fazer faz feito fez ficar ficou fica fique todo toda todos todas tudo cada mesmo mesma então entao porque
-porquê quando onde ainda também tambem depois antes sobre muito muita muitos muitas vamos vou vai vão seria
-sendo deve pelo pela pelos pelas eles elas aquilo aquele aquela nada sempre apenas nosso nossa minha meus
-minhas seus suas qual quais quem tipo coisa coisas assim dessa desse disso nisso numa num algum alguma
-outro outra outros outras será teve tinha temos foram fazendo deixa deixar coloca colocar quer ser ter era
-essas esses estes estas cara já ja só so tb tá ta tô to vez vezes bem bom boa ok okay blz beleza obrigado
-valeu favor preciso precisa precisamos acho achei veja ver vendo olha olhar sabe saber usar usa usando
-the and this that with from your have just like what will into https http www for are you can not but
-was were been has had its it's they them then than there their here when where which while who why how
-all any each some more most other such only own same very also would could should please make sure use
-using want need get got let know think one two new now see look still yes yeah thanks thank right well
-claude code
-""".split())
 
-def sem_acento(w):
-    return unicodedata.normalize("NFKD", w).encode("ascii", "ignore").decode()
+def session_files(home):
+    """Sessões em instalações atuais usam rollout-*.jsonl; tolera outros .jsonl."""
+    found = []
+    for name in ("sessions", "archived_sessions"):
+        root = home / name
+        if root.is_dir():
+            found.extend(p for p in root.rglob("*.jsonl") if p.is_file())
+    return sorted(set(found))
 
-def limpa(txt):
-    txt = re.sub(r"<([a-z_-]+)[^>]*>.*?</\1>", " ", txt, flags=re.S)   # blocos de sistema
-    txt = re.sub(r"\[(Image|Pasted text|Imagem)[^\]]*\]", " ", txt, flags=re.I)
-    txt = re.sub(r"<[^>]{1,200}>", " ", txt)
-    return txt.strip()
 
-def texto_usuario(c):
-    if isinstance(c, str):
-        return c
-    if isinstance(c, list):
-        if any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c):
-            return None
-        return " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
-    return None
+def timestamp(value):
+    if not value:
+        return None
+    try:
+        result = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=dt.timezone.utc)
+        return result.astimezone()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def is_model_id(value):
+    """Keep actual model identifiers; exclude internal orchestration modes."""
+    name = str(value).strip().lower()
+    return name.startswith(("gpt-", "o1", "o3", "o4", "codex-")) and name != "codex-auto-review"
+
+
+def read_session(path):
+    """Stream a JSONL file, ignoring malformed/truncated lines and unknown events."""
+    meta = {}
+    items = []
+    seen_records = set()
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                kind, payload = event.get("type"), event.get("payload") or {}
+                if not isinstance(payload, dict):
+                    continue
+                if kind == "session_meta" and not meta:
+                    meta = payload
+                elif kind == "turn_context":
+                    # Context can name an internal review/override mode, not the
+                    # model that generated the turn. Model ranking comes from usage.
+                    continue
+                elif kind == "response_item":
+                    typ, role = payload.get("type"), payload.get("role")
+                    when = timestamp(event.get("timestamp"))
+                    if not when:
+                        continue
+                    if typ == "message" and role in ("user", "assistant"):
+                        # Count exchange messages, never inspect or export prompt text.
+                        if payload.get("content") is not None and not (isinstance(payload.get("content"), list) and not payload.get("content")):
+                            key = ("message", payload.get("id") or (role, when.isoformat()))
+                            if key not in seen_records:
+                                seen_records.add(key)
+                                items.append((when, role, None, None))
+                    elif typ in ("function_call", "custom_tool_call"):
+                        name = payload.get("name")
+                        if name:
+                            key = ("tool", payload.get("call_id") or payload.get("id") or (name, when.isoformat()))
+                            if key not in seen_records:
+                                seen_records.add(key)
+                                items.append((when, "tool", str(name), None))
+                elif kind == "token_usage_record":
+                    # The `usage` and `turn_token_usage` describe the same turn.
+                    # Never sum `thread_token_usage`, which is cumulative.
+                    usage = payload.get("turn_token_usage") or payload.get("usage") or {}
+                    response_id = payload.get("response_id") or payload.get("turn_id") or event.get("ordinal")
+                    if not isinstance(usage, dict) or response_id in seen_records:
+                        continue
+                    seen_records.add(response_id)
+                    when = timestamp(event.get("timestamp"))
+                    if when:
+                        model = payload.get("model")
+                        if model and is_model_id(model):
+                            items.append((when, "model", str(model), None))
+                        items.append((when, "tokens", usage, None))
+    except OSError:
+        return meta, []
+    return meta, items
+
+
+def collect(home, year=None, start=None, end=None):
+    files = session_files(home)
+    sessions = {}
+    for path in files:
+        meta, items = read_session(path)
+        sid = str(meta.get("session_id") or meta.get("id") or path.stem)
+        rec = sessions.setdefault(sid, {"meta": meta, "items": [], "files": set()})
+        rec["items"].extend(items)
+        rec["files"].add(str(path))
+
+    all_items = []
+    for sid, rec in sessions.items():
+        unique = {}
+        for item in rec["items"]:
+            when, kind, value, _ = item
+            key = (when.isoformat(), kind, json.dumps(value, sort_keys=True, ensure_ascii=False) if isinstance(value, dict) else value)
+            unique.setdefault(key, item)
+        for item in unique.values():
+            all_items.append((sid, *item[:3]))
+
+    # Collect sanitized folder labels separately for on-screen use only.
+    project_labels = {}
+    for sid, rec in sessions.items():
+        cwd = (rec.get("meta") or {}).get("cwd")
+        if cwd:
+            project_labels[sid] = pathlib.Path(str(cwd)).name or "Projeto"
+
+    dates = sorted({x[1].date() for x in all_items})
+    available = sorted({d.year for d in dates})
+    if start:
+        start_date = dt.date.fromisoformat(start)
+    else:
+        start_date = dt.date(year or dt.date.today().year, 1, 1) if year else None
+    if end:
+        end_date = dt.date.fromisoformat(end)
+    else:
+        end_date = dt.date(year or dt.date.today().year, 12, 31) if year else None
+    selected = [x for x in all_items if (start_date is None or x[1].date() >= start_date)
+                and (end_date is None or x[1].date() <= end_date)]
+
+    prompts, responses, tools, models = [], [], collections.Counter(), collections.Counter()
+    totals = collections.Counter()
+    daily = collections.Counter()
+    project_sessions = collections.Counter()
+    session_activity = collections.defaultdict(list)
+    session_tokens = collections.Counter()
+    for sid, when, kind, value in selected:
+        if kind == "user": prompts.append((sid, when))
+        elif kind == "assistant": responses.append((sid, when))
+        elif kind == "tool": tools[value] += 1
+        elif kind == "model": models[value] += 1
+        elif kind == "tokens":
+            # Per-turn values only; cumulative thread totals intentionally omitted.
+            for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens"):
+                value_n = value.get(key)
+                if isinstance(value_n, (int, float)) and value_n >= 0:
+                    totals[key] += value_n
+                    session_tokens[sid] += value_n if key == "total_tokens" else 0
+        daily[when.date().isoformat()] += 1
+        session_activity[sid].append(when)
+    for sid in session_activity:
+        label = project_labels.get(sid)
+        if label:
+            project_sessions[label] += 1
+
+    days = sorted(daily)
+    dates_active = [dt.date.fromisoformat(d) for d in days]
+    streak = best = 0
+    streak_start = best_start = best_end = None
+    for day in dates_active:
+        if streak_start is None or (day - dates_active[dates_active.index(day)-1]).days != 1:
+            streak, streak_start = 1, day
+        else:
+            streak += 1
+        if streak > best:
+            best, best_start, best_end = streak, streak_start, day
+
+    hourly = collections.Counter(x[1].hour for x in prompts)
+    session_durations = {}
+    for sid, stamps in session_activity.items():
+        stamps.sort()
+        # Recorded interaction time estimate: sum gaps <= 15 minutes.
+        session_durations[sid] = sum((b-a).total_seconds() for a,b in zip(stamps, stamps[1:])
+                                     if (b-a).total_seconds() <= 900)
+    start_value = min(days) if days else None
+    end_value = max(days) if days else None
+    return {
+        "period": {"start": start.isoformat() if start else start_value,
+                   "end": end.isoformat() if end else end_value, "year": year,
+                   "available_years": available, "history": year is None and start is None and end is None},
+        "sessions": len(session_activity), "prompts": len(prompts), "responses": len(responses),
+        "messages": len(prompts) + len(responses), "days_active": len(days),
+        "average_sessions_per_active_day": round(len(session_activity)/len(days), 2) if days else 0,
+        "average_messages_per_session": round((len(prompts)+len(responses))/len(session_activity), 2) if session_activity else 0,
+        "longest_streak_days": best, "streak_start": best_start.isoformat() if best_start else None,
+        "streak_end": best_end.isoformat() if best_end else None,
+        "peak_day": max(daily, key=daily.get) if daily else None,
+        "peak_month": collections.Counter(d[:7] for d in days).most_common(1)[0][0] if days else None,
+        "peak_hour": hourly.most_common(1)[0][0] if hourly else None,
+        "longest_session_recorded_hours": round(max(session_durations.values(), default=0)/3600, 2),
+        "recorded_interaction_hours_estimate": round(sum(session_durations.values())/3600, 2),
+        "tokens": dict(totals), "models": dict(models), "tools": dict(tools),
+        "projects": len(project_sessions), "top_projects": list(project_sessions.most_common(8)),
+        "largest_token_session": max(session_tokens.values(), default=0),
+        "daily_activity": dict(daily), "sessions_detected": len(sessions),
+        "session_files": len(files), "available_years": available,
+        "privacy": {"conversation_text_saved": False, "absolute_paths_included": False},
+        "limitations": ["Cost is unavailable: Codex sessions do not establish subscription charges or a reliable API price.",
+                        "Code lines, commits, file writes and programming languages are unavailable from these records.",
+                        "Recorded interaction time sums gaps up to 15 minutes; it is an estimate, not measured active time."]
+    }
+
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--saida", required=True)
-    ap.add_argument("--ano", type=int, default=dt.date.today().year)
-    ap.add_argument("--pasta", default=os.path.join(os.path.expanduser("~"), ".claude", "projects"))
-    a = ap.parse_args()
+    ap.add_argument("--ano", type=int, default=None, help="Year to analyze (default: current year)")
+    ap.add_argument("--inicio", help="Start date YYYY-MM-DD")
+    ap.add_argument("--fim", help="End date YYYY-MM-DD")
+    ap.add_argument("--pasta", help="Codex home (defaults to CODEX_HOME or ~/.codex)")
+    ap.add_argument("--historico", action="store_true", help="Analyze all available dates")
+    args = ap.parse_args()
+    home = pathlib.Path(args.pasta).expanduser() if args.pasta else codex_home()
+    year = None if args.historico or args.inicio or args.fim else (args.ano or dt.date.today().year)
+    data = collect(home, year=year, start=args.inicio, end=args.fim)
+    data["generated_at"] = dt.datetime.now().astimezone().isoformat()
+    if data["sessions_detected"] == 0:
+        sys.exit(f"Não encontrei sessões Codex em {home} (sessions/ ou archived_sessions/).")
+    out = pathlib.Path(args.saida).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(data, ensure_ascii=False, indent=2))
 
-    arquivos = glob.glob(os.path.join(a.pasta, "**", "*.jsonl"), recursive=True)
-    if not arquivos:
-        sys.exit(f"Não achei conversas do Claude Code em {a.pasta}")
-
-    vistos = set(); tok = collections.Counter(); custo = 0.0
-    tempos = collections.defaultdict(list)
-    msgs = []                      # (datetime, texto) das mensagens da pessoa
-    palavras_claude = 0
-    linhas = 0; comandos = 0; arq_editados = set()
-
-    for f in arquivos:
-        sub = "subagents" in f.replace("\\", "/").split("/")
-        try:
-            fh = open(f, encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        with fh:
-            for line in fh:
-                if '"timestamp"' not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    continue
-                tipo, ts = d.get("type"), d.get("timestamp")
-                if tipo not in ("user", "assistant") or not ts:
-                    continue
-                try:
-                    T = dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
-                except ValueError:
-                    continue
-                if T.year != a.ano:
-                    continue
-                m = d.get("message") or {}
-                c = m.get("content")
-                if tipo == "assistant":
-                    if isinstance(c, list):
-                        for x in c:
-                            if not isinstance(x, dict):
-                                continue
-                            if x.get("type") == "tool_use":
-                                nome = x.get("name", ""); inp = x.get("input") or {}
-                                if nome == "Bash":
-                                    comandos += 1
-                                elif nome == "Write":
-                                    linhas += str(inp.get("content", "")).count("\n") + 1
-                                    arq_editados.add(inp.get("file_path"))
-                                elif nome == "Edit":
-                                    linhas += str(inp.get("new_string", "")).count("\n") + 1
-                                    arq_editados.add(inp.get("file_path"))
-                                elif nome == "MultiEdit":
-                                    for e in inp.get("edits") or []:
-                                        linhas += str(e.get("new_string", "")).count("\n") + 1
-                                    arq_editados.add(inp.get("file_path"))
-                            elif x.get("type") == "text" and not sub:
-                                palavras_claude += len(x.get("text", "").split())
-                    chave = (m.get("id"), d.get("requestId"))
-                    if chave in vistos:
-                        continue
-                    vistos.add(chave)
-                    u = m.get("usage") or {}
-                    modelo = m.get("model", "")
-                    if u and modelo != "<synthetic>":
-                        e, s_, cr = preco(modelo)
-                        i, o = u.get("input_tokens", 0) or 0, u.get("output_tokens", 0) or 0
-                        r, w = u.get("cache_read_input_tokens", 0) or 0, u.get("cache_creation_input_tokens", 0) or 0
-                        tok["entrada"] += i; tok["saida"] += o; tok["cache_leitura"] += r; tok["cache_escrita"] += w
-                        custo += (i * e + o * s_ + r * cr + w * e * 1.25) / 1e6
-                    if not sub:
-                        tempos[d.get("sessionId")].append(T)
-                else:
-                    if sub or d.get("isMeta") or d.get("isCompactSummary") or d.get("isSidechain"):
-                        continue
-                    txt = texto_usuario(c)
-                    if not txt:
-                        continue
-                    tempos[d.get("sessionId")].append(T)
-                    if txt.lstrip().startswith(("<", "[", "Caveat:", "This session is being continued",
-                                                "Base directory")) or re.search(r"<(artifact|task-notification|system-reminder)", txt):
-                        continue      # mensagens automáticas do app, não da pessoa
-                    txt = limpa(txt)
-                    if txt:
-                        msgs.append((T, txt))
-
-    if not msgs:
-        sys.exit(f"Não achei mensagens suas em {a.ano}.")
-
-    # horas conversando: soma das lacunas de até 15 min dentro de cada conversa
-    segs = 0; maior = 0
-    for ts in tempos.values():
-        ts.sort(); s = sum(g for g in ((b - x).total_seconds() for x, b in zip(ts, ts[1:])) if g <= 900)
-        segs += s; maior = max(maior, s)
-
-    # dias, sequência, horário
-    dias = collections.Counter(T.date() for T, _ in msgs)
-    horas = collections.Counter(T.hour for T, _ in msgs)
-    ds = sorted(dias)
-    melhor = atual = 1; ini_m = fim_m = ini = ds[0]
-    for x, b in zip(ds, ds[1:]):
-        if (b - x).days == 1:
-            atual += 1
-            if atual > melhor:
-                melhor, ini_m, fim_m = atual, ini, b
-        else:
-            atual, ini = 1, b
-    madrugada = sum(horas[h] for h in range(0, 5))
-
-    # palavras da pessoa e palavra do ano
-    palavras_voce = sum(len(re.findall(r"[a-zA-ZÀ-ÿ]+", t)) for _, t in msgs if len(t) <= 3000)
-    cont = collections.Counter(); grafia = collections.defaultdict(collections.Counter)
-    for _, t in msgs:
-        if len(t) > 3000:          # texto colado não conta
-            continue
-        t = re.sub(r"\S*[/\\]\S*|\S+\.\w{2,4}\b", " ", t.lower())   # caminhos, links e arquivos
-        for w in re.findall(r"[a-zà-ÿ]{4,}", t):
-            k = sem_acento(w)
-            if w not in STOP and k not in STOP:
-                cont[k] += 1; grafia[k][w] += 1
-    # "vídeo" e "video" contam juntos; aparece a grafia mais usada
-    top = [(grafia[k].most_common(1)[0][0], n) for k, n in cont.most_common(2)] + [("", 0), ("", 0)]
-
-    # bordão: a mensagem curta que mais se repete
-    curtas = collections.Counter()
-    for _, t in msgs:
-        n = re.sub(r"[\s.!?,;:]+$", "", t.lower().strip())
-        if 2 <= len(n) <= 24 and not n.startswith("/") and not n.isdigit():
-            curtas[n] += 1
-    bord = curtas.most_common(2) + [("", 0), ("", 0)]
-    bordao, so_bordao = bord[0]
-    com_bordao = sum(1 for _, t in msgs if bordao and re.search(r"(?<![a-zà-ÿ])" + re.escape(bordao) + r"(?![a-zà-ÿ])", t.lower()))
-
-    dados = dict(
-        ano=a.ano, hoje=dt.date.today().isoformat(),
-        mensagens=len(msgs), conversas=len(tempos),
-        tokens_total=sum(tok.values()), tokens_claude=tok["saida"], tokens=dict(tok),
-        custo_usd=round(custo),
-        horas=round(segs / 3600), conversa_mais_longa_h=round(maior / 3600, 1),
-        sequencia_dias=melhor, sequencia_inicio=ini_m.isoformat(), sequencia_fim=fim_m.isoformat(),
-        dias_ativos=len(ds), dias_periodo=(ds[-1] - ds[0]).days + 1, primeiro_dia=ds[0].isoformat(),
-        hora_pico=horas.most_common(1)[0][0], madrugada=madrugada,
-        palavras_voce=palavras_voce, palavras_claude=palavras_claude,
-        palavra1=top[0][0], palavra1_n=top[0][1], palavra2=top[1][0], palavra2_n=top[1][1],
-        bordao=bordao, bordao_n=max(com_bordao, so_bordao), bordao_so=so_bordao,
-        bordao2=bord[1][0], bordao2_n=bord[1][1],
-        linhas=linhas, comandos=comandos, arquivos=len([x for x in arq_editados if x]),
-    )
-    with open(a.saida, "w", encoding="utf-8") as fo:
-        json.dump(dados, fo, ensure_ascii=False, indent=2)
-    print(json.dumps(dados, ensure_ascii=False, indent=2))
 
 if __name__ == "__main__":
     main()
